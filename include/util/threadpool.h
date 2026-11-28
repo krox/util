@@ -4,10 +4,12 @@
 #include "util/synchronized.h"
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <exception>
 #include <functional>
 #include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -286,48 +288,230 @@ class ThreadPool
 	}
 };
 
-// Run a function in parallel on each worker thread.
-// - Each worker thread gets their own copy of the function object, which must
-//   thus be copyable.
-// - The function object is invoked with (thread_id, num_threads).
-// - If 'f' returns non-void, the results are collected and returned as a
-//   vector (Ordered by participant-ID)
-// - If any instance of 'f' throws, the exception is propagated. If multiple
-//   workers throw, all but one exception are discarded.
-// - No guarantee on actual number of participating workers, but it will be at
-//   most 'num_threads()'.
-// - future: stop other workers early as soon as one throws.
-auto parallel(ThreadPool &pool, std::invocable<int, int> auto f)
+// Fork/join parallelism without a task queue.
+// - Not thread-safe. Call set_num_threads() and operator() from one thread,
+//   and do not call them from inside a running section.
+// - set_num_threads() only stores a count. Workers are created on the next
+//   parallel call when that count does not match the threads already running,
+//   and they sleep between calls. The destructor joins them.
+// - num_threads() is never negative. The default, and set_num_threads(-1),
+//   is std::thread::hardware_concurrency() (itself possibly 0).
+// - operator() returns only after every participant has finished, so
+//   references captured by the callable do not escape.
+// - The callable is copied once per worker and must be copyable. Workers do
+//   not invoke the same object.
+// - num_threads() == 0 runs the callable on the calling thread as (0, 1).
+//   num_threads() still returns 0.
+// - If the callable returns non-void, results come back in worker-id order.
+//   If several workers throw, all of them finish first, then the exception
+//   from the lowest thread id is rethrown.
+class Fabric
 {
-	using Result = std::invoke_result_t<decltype(f), int, int>;
-	int n = pool.num_threads();
-	if (n == 0)
-		throw std::runtime_error("parallel requires at least one worker");
-
-	std::vector<Task<Result>> tasks;
-	tasks.reserve(n);
-	for (int i = 0; i < n; ++i)
-		tasks.push_back(pool.async(f, i, n));
-
-	// wait for all work to finish before collecting results. This ensures
-	// no references escape in case of an exception.
-	for (auto &t : tasks)
-		t.wait();
-
-	if constexpr (std::is_same_v<Result, void>)
+	struct Call
 	{
-		for (auto &t : tasks)
-			t.get();
-	}
-	else
+		virtual ~Call() = default;
+		virtual void run() = 0;
+	};
+
+	template <class F> struct CallImpl final : Call
 	{
-		std::vector<Result> results;
-		results.reserve(tasks.size());
-		for (auto &t : tasks)
-			results.push_back(t.get());
-		return results;
+		F fn_;
+		explicit CallImpl(F fn) : fn_(std::move(fn)) {}
+		void run() override { fn_(); }
+	};
+
+	int requested_ = -1;
+	int spawned_ = 0;
+	unsigned epoch_ = 0;
+	int remaining_ = 0;
+	bool stop_ = false;
+
+	std::mutex mutex_;
+	std::condition_variable cv_work_;
+	std::condition_variable cv_done_;
+	std::vector<std::unique_ptr<Call>> jobs_;
+	std::vector<std::exception_ptr> errors_;
+	std::vector<std::jthread> threads_;
+
+	void stop_workers()
+	{
+		{
+			std::lock_guard lock(mutex_);
+			stop_ = true;
+		}
+		cv_work_.notify_all();
+		threads_.clear();
+		jobs_.clear();
+		errors_.clear();
+		stop_ = false;
+		epoch_ = 0;
+		remaining_ = 0;
+		spawned_ = 0;
 	}
-}
+
+	void ensure_workers(int n)
+	{
+		if (spawned_ == n)
+			return;
+		stop_workers();
+		if (n == 0)
+			return;
+
+		jobs_.resize((size_t)n);
+		errors_.resize((size_t)n);
+		threads_.reserve((size_t)n);
+		for (int i = 0; i < n; ++i)
+			threads_.emplace_back([this, i] { worker_loop(i); });
+		spawned_ = n;
+	}
+
+	void worker_loop(int index)
+	{
+		unsigned seen = 0;
+		while (true)
+		{
+			std::unique_ptr<Call> job;
+			{
+				std::unique_lock lock(mutex_);
+				cv_work_.wait(lock, [&] { return stop_ || epoch_ != seen; });
+				if (stop_)
+					return;
+				seen = epoch_;
+				job = std::move(jobs_[(size_t)index]);
+			}
+
+			std::exception_ptr error = nullptr;
+			try
+			{
+				job->run();
+			}
+			catch (...)
+			{
+				error = std::current_exception();
+			}
+			job.reset();
+
+			{
+				std::lock_guard lock(mutex_);
+				errors_[(size_t)index] = std::move(error);
+				if (--remaining_ == 0)
+					cv_done_.notify_one();
+			}
+		}
+	}
+
+	// Wake workers and rethrow the first exception after all of them finish.
+	void dispatch(int n)
+	{
+		{
+			std::lock_guard lock(mutex_);
+			for (auto &error : errors_)
+				error = nullptr;
+			remaining_ = n;
+			++epoch_;
+		}
+		cv_work_.notify_all();
+
+		{
+			std::unique_lock lock(mutex_);
+			cv_done_.wait(lock, [&] { return remaining_ == 0; });
+		}
+
+		for (auto &error : errors_)
+			if (error)
+				std::rethrow_exception(error);
+	}
+
+  public:
+	Fabric() = default;
+
+	explicit Fabric(int n) { set_num_threads(n); }
+
+	Fabric(Fabric const &) = delete;
+	Fabric(Fabric &&) = delete;
+	Fabric &operator=(Fabric const &) = delete;
+	Fabric &operator=(Fabric &&) = delete;
+
+	~Fabric() { stop_workers(); }
+
+	// Stores the worker count for the next parallel call. -1 selects
+	// std::thread::hardware_concurrency(). Does not start or join threads.
+	void set_num_threads(int n)
+	{
+		assert(n >= -1);
+		requested_ = n;
+	}
+
+	// Never negative. Resolves a requested count of -1.
+	int num_threads() const noexcept
+	{
+		if (requested_ < 0)
+			return (int)std::thread::hardware_concurrency();
+		return requested_;
+	}
+
+	// Run f once per worker as f(thread_id, num_threads). Blocks until every
+	// participant has returned. With zero workers, calls f(0, 1) inline.
+	auto operator()(std::invocable<int, int> auto &&f)
+	{
+		using Fn = std::remove_cvref_t<decltype(f)>;
+		using Result = std::invoke_result_t<Fn &, int, int>;
+
+		int n = num_threads();
+		ensure_workers(n);
+		if (n == 0)
+		{
+			if constexpr (std::is_void_v<Result>)
+			{
+				std::invoke(f, 0, 1);
+				return;
+			}
+			else
+			{
+				std::vector<Result> results;
+				results.push_back(std::invoke(f, 0, 1));
+				return results;
+			}
+		}
+
+		if constexpr (std::is_void_v<Result>)
+		{
+			std::vector<std::unique_ptr<Call>> staged((size_t)n);
+			for (int i = 0; i < n; ++i)
+			{
+				auto task = [fn = Fn(f), i, n]() mutable {
+					std::invoke(fn, i, n);
+				};
+				staged[(size_t)i] =
+				    std::make_unique<CallImpl<decltype(task)>>(std::move(task));
+			}
+			jobs_.swap(staged);
+			dispatch(n);
+		}
+		else
+		{
+			// optional so Result need not be default-constructible
+			std::vector<std::optional<Result>> slots((size_t)n);
+			std::vector<std::unique_ptr<Call>> staged((size_t)n);
+			for (int i = 0; i < n; ++i)
+			{
+				auto task = [fn = Fn(f), i, n, &slots]() mutable {
+					slots[(size_t)i].emplace(std::invoke(fn, i, n));
+				};
+				staged[(size_t)i] =
+				    std::make_unique<CallImpl<decltype(task)>>(std::move(task));
+			}
+			jobs_.swap(staged);
+			dispatch(n);
+
+			std::vector<Result> results;
+			results.reserve((size_t)n);
+			for (auto &slot : slots)
+				results.push_back(std::move(*slot));
+			return results;
+		}
+	}
+};
 
 struct bulk_options
 {
@@ -336,7 +520,7 @@ struct bulk_options
 };
 
 // parallel loop: execute 'f(x)' for each element 'x' in the range 'r'
-void parallel_for_each(ThreadPool &pool,
+void parallel_for_each(Fabric &fabric,
                        std::ranges::random_access_range auto &&r, auto f,
                        bulk_options options)
 {
@@ -347,7 +531,7 @@ void parallel_for_each(ThreadPool &pool,
 	assert(options.chunk_size >= 1);
 
 	relaxed_atomic<size_t> next{0};
-	parallel(pool, [&](int, int) {
+	fabric([&](int, int) {
 		while (true)
 		{
 			size_t begin = next.fetch_add(options.chunk_size);
@@ -362,7 +546,7 @@ void parallel_for_each(ThreadPool &pool,
 
 // parallel loop with worker-local scratch state: execute 'f(state, x)' for
 // each element 'x' in the range 'r'
-void parallel_for_each(ThreadPool &pool,
+void parallel_for_each(Fabric &fabric,
                        std::ranges::random_access_range auto &&r,
                        auto make_state, auto f, bulk_options options)
 {
@@ -377,7 +561,7 @@ void parallel_for_each(ThreadPool &pool,
 
 	relaxed_atomic<size_t> next{0};
 
-	parallel(pool, [&](int, int) {
+	fabric([&](int, int) {
 		// early-out for late-arriving workers: If no work is left, dont create
 		// any state.
 		if (next.load() >= count)
@@ -398,7 +582,7 @@ void parallel_for_each(ThreadPool &pool,
 
 // parallel filter: collect all elements 'x' for which 'f(x)' returns true.
 // Order of the returned elements is unspecified.
-auto parallel_filter_unordered(ThreadPool &pool,
+auto parallel_filter_unordered(Fabric &fabric,
                                std::ranges::random_access_range auto &&r,
                                auto f, bulk_options options)
 {
@@ -411,7 +595,7 @@ auto parallel_filter_unordered(ThreadPool &pool,
 
 	relaxed_atomic<size_t> next{0};
 
-	auto result = parallel(pool, [&](int, int) {
+	auto result = fabric([&](int, int) {
 		std::vector<T> output;
 
 		while (true)
@@ -438,7 +622,7 @@ auto parallel_filter_unordered(ThreadPool &pool,
 // parallel filter with worker-local scratch state: collect all elements 'x'
 // for which 'f(state, x)' returns true. Order of the returned elements is
 // unspecified.
-auto parallel_filter_unordered(ThreadPool &pool,
+auto parallel_filter_unordered(Fabric &fabric,
                                std::ranges::random_access_range auto &&r,
                                auto make_state, auto f, bulk_options options)
 {
@@ -454,7 +638,7 @@ auto parallel_filter_unordered(ThreadPool &pool,
 
 	relaxed_atomic<size_t> next{0};
 
-	auto result = parallel(pool, [&](int, int) {
+	auto result = fabric([&](int, int) {
 		std::vector<T> output;
 
 		if (next.load() >= count)

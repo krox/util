@@ -6,6 +6,9 @@
 
 #include "util/gnuplot.h"
 
+#include <cmath>
+#include <limits>
+
 using namespace util;
 
 template <typename Dist> void test_distribution(Dist dist, int l = 4)
@@ -77,6 +80,43 @@ template <typename T> void test_int_dist(T a, T b)
 
 	CHECK(min == a);
 	CHECK(max == b);
+}
+
+TEST_CASE("exponential_integer", "[random]")
+{
+	struct SeqRng
+	{
+		uint64_t seq[2];
+		int i = 0;
+		uint64_t operator()() { return seq[i++]; }
+	};
+
+	auto sample = [](uint64_t k_bits, uint64_t frac_bits) {
+		SeqRng rng{{k_bits, frac_bits}};
+		return exponential_integer(rng);
+	};
+
+	CHECK(sample(0, 0) == 0);
+	CHECK(sample(UINT64_C(0x7fffffffffffffff), 0) == 0);
+	CHECK(sample(UINT64_C(0x8000000000000000), 0) == (UINT64_C(1) << 32));
+	CHECK(sample(std::numeric_limits<uint64_t>::max() - 1, 0) ==
+	      (UINT64_C(63) << 32));
+	CHECK(sample(std::numeric_limits<uint64_t>::max(), 0) ==
+	      (UINT64_C(64) << 32));
+
+	// j = 255 uses the wrapped last table slope.
+	const uint64_t last_bin = UINT64_C(0xff) << 56;
+	CHECK(sample(0, last_bin) == 4270810041u);
+
+	constexpr size_t n = 1'000'000;
+	Estimator<1> est;
+	xoshiro256 rng("exponential_integer");
+	for (size_t i = 0; i < n; ++i)
+		est.add(static_cast<double>(exponential_integer(rng)));
+
+	const double mean = std::ldexp(1.0, 32) / std::log(2.0);
+	CHECK(est.mean() == Catch::Approx(mean).epsilon(0.01));
+	CHECK(est.variance() == Catch::Approx(mean * mean).epsilon(0.02));
 }
 
 TEST_CASE("integer unifom distribution", "[random]")

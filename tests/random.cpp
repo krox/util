@@ -119,6 +119,44 @@ TEST_CASE("exponential_integer", "[random]")
 	CHECK(est.variance() == Catch::Approx(mean * mean).epsilon(0.02));
 }
 
+TEST_CASE("xoshiro256 two-word seed", "[random]")
+{
+	auto first = [](uint64_t x, uint64_t y) {
+		xoshiro256 rng(x, y);
+		return rng();
+	};
+
+	const uint64_t a = first(1, 2);
+	CHECK(first(1, 3) != a);
+	CHECK(first(4, 2) != a);
+	CHECK(first(1, 2) != first(2, 1));
+	CHECK(first(0, 1) != first(1, 0));
+	CHECK(first(0, 0) != first(0, 1));
+	CHECK(first(0, 0) != first(1, 0));
+	CHECK(first(7, 7) != 0);
+
+	xoshiro256 seeded;
+	seeded.seed(11, 22);
+	xoshiro256 constructed(11, 22);
+	CHECK(seeded() == constructed());
+
+	for (uint64_t x :
+	     {UINT64_C(0), UINT64_C(1), UINT64_C(42), UINT64_C(0x9e3779b97f4a7c15)})
+	{
+		xoshiro256 one(x);
+		for (uint64_t y : {UINT64_C(0), UINT64_C(1), x, ~x})
+		{
+			xoshiro256 two(x, y);
+			CHECK(one() != two());
+			one.seed(x);
+		}
+
+		xoshiro256 one_y(x);
+		xoshiro256 swapped(0, x);
+		CHECK(one_y() != swapped());
+	}
+}
+
 TEST_CASE("integer unifom distribution", "[random]")
 {
 	test_int_dist<int>(-19, -1);

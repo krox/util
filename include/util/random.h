@@ -270,6 +270,10 @@ class xoshiro256
 
 	// constructor with explicit seeds
 	constexpr explicit xoshiro256(uint64_t x) noexcept { seed(x); }
+	constexpr explicit xoshiro256(uint64_t x, uint64_t y) noexcept
+	{
+		seed(x, y);
+	}
 	explicit xoshiro256(std::string_view s) noexcept { seed(s); }
 
 	// seed from random device (takes full 256 bits of entropy)
@@ -287,6 +291,22 @@ class xoshiro256
 		s[1] = gen();
 		s[2] = gen();
 		s[3] = gen();
+	}
+
+	// seed from two 64 bit integers
+	constexpr void seed(uint64_t x, uint64_t y) noexcept
+	{
+		// NOTE: there is some arbitrariness in the mixing, but the code below:
+		// * ensures even the first sample (which only depends on s[1]) is
+		//   affected by both seeds.
+		// * there is no obvious symmetry when swapping x and y.
+		// * no obvious overlap with the single-uint64_t seeding.
+		splitmix64 gx(x);
+		splitmix64 gy(y);
+		s[0] = gx();
+		s[1] = gx() + gy();
+		s[2] = gx() + gy();
+		s[3] = gy();
 	}
 
 	// seed from a random device (taking full 256 bits of entropy)

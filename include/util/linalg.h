@@ -53,6 +53,8 @@ Notes on implementation details/performance:
 
 namespace util {
 
+using int128 = __int128;
+
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
@@ -191,6 +193,22 @@ template <class T, int N> struct Vector : VectorStorage<T, N>
 	}
 	std::span<T> flat() noexcept { return std::span(data(), N); }
 	std::span<const T> flat() const noexcept { return std::span(data(), N); }
+
+	UTIL_DEVICE bool operator==(Vector const &other) const noexcept
+	{
+		for (int i = 0; i < N; ++i)
+			if (data()[i] != other.data()[i])
+				return false;
+		return true;
+	}
+
+	template <class U> UTIL_DEVICE Vector<U, N> to() const noexcept
+	{
+		Vector<U, N> r;
+		for (int i = 0; i < N; ++i)
+			r.data()[i] = static_cast<U>(data()[i]);
+		return r;
+	}
 };
 
 // Helper macros to define the plethora of vector-vector and vector-scalar
@@ -322,6 +340,14 @@ UTIL_DEVICE auto inner_product(Vector<T, N> const &a,
 	for (int i = 1; i < N; ++i)
 		r += conj(a(i)) * b(i);
 	return r;
+}
+
+// 2-dimensional cross product. (no complex conjugation).
+template <class T, class U>
+UTIL_DEVICE auto cross(Vector<T, 2> const &a, Vector<U, 2> const &b) noexcept
+    -> decltype(a(0) * b(0))
+{
+	return a(0) * b(1) - a(1) * b(0);
 }
 
 // 3-dimensional cross product. (no complex conjugation).

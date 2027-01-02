@@ -31,6 +31,7 @@ CPMAddPackage(
 | FFTW3 | optional | system-installed | `UTIL_FFTW` |
 | HDF5 | optional | system-installed | `UTIL_HDF5` |
 | Lua | optional | fetched from lua.org | `UTIL_LUA` |
+| SDL2 | demo only | system-installed | `UTIL_BUILD_APPS` (skipped if missing) |
 
 Policy: System dependencies are always opt-in so the project remains easy to build on machines with minimal packages installed.
 
@@ -54,7 +55,7 @@ Of course, licenses for the upstream-libraries (FFTW, BLAKE3, libfmt, HDF5, ...)
 ## Module index
 
 - Containers and such: [vector](#vector), [hash_map](#hash_map), [fixed_map](#fixed_map), [bit_vector](#bit_vector-utilbit_vectorh), [span](#span-utilspanh), [ndarray](#ndarray), [ring_buffer](#ring_buffer), [memory](#memory-utilmemoryh)
-- Numerical algorithms, data handling and visualization: [stats](#utilstatsh), [numerics](#utilnumericsh), [complex](#utilcomplexh), [ddouble](#utilddoubleh), [fft](#utilffth), [linalg](#linalg-utilinalgh), [random](#utilrandomh), [sampler](#utilsamplerh), [gnuplot](#utilgnuploth)
+- Numerical algorithms, data handling and visualization: [stats](#utilstatsh), [numerics](#utilnumericsh), [complex](#utilcomplexh), [ddouble](#utilddoubleh), [fft](#utilffth), [linalg](#linalg-utilinalgh), [geometry](#geometry-utilgeometryh), [random](#utilrandomh), [sampler](#utilsamplerh), [gnuplot](#utilgnuploth)
 - File I/O: [json](#utiljsonh), [numpy](#utilnumpyh), [hdf5](#hdf5), [io](#utilioh)
 - Multithreading support: [synchronized](#utilsynchronizedh), [threadpool](#utilthreadpoolh)
 - Misc utilities: [hash](#utilhashh), [functional](#utilfunctionalh), [lazy](#utillazyh), [logging](#utilloggingh), [series](#utilseriesh), [simd](#utilsimdh)
@@ -297,6 +298,31 @@ void example()
 ```
 
 
+
+## geometry (`util/geometry.h`)
+
+Exact integer predicates and an incremental 2D Delaunay triangulation.
+Coordinates are `util::Vec2i` (`util::Vector<int32_t, 2>`). `orient2d` is exact
+for the full `int32_t` range. `incircle` and `Delaunay2D::insert` require
+coordinates with absolute value at most `2^29`.
+
+```cpp
+#include "util/geometry.h"
+
+void example()
+{
+  util::Delaunay2D dt;
+  dt.insert(util::Vec2i(0, 0));
+  dt.insert(util::Vec2i(4, 0));
+  dt.insert(util::Vec2i(0, 3));
+  auto tri = dt.triangle(0);
+  (void)tri;
+}
+```
+
+An interactive SDL2 demo is built as `delaunay_demo` when apps are enabled and
+SDL2 is available. Click to insert points, `R` adds a random point, `C` clears,
+`O` toggles circumcircles.
 
 ## `util/random.h`
 

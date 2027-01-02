@@ -242,6 +242,7 @@ endif()
 set(UTIL_SOURCES
 	src/util/error.cpp
 	src/util/fft.cpp
+	src/util/geometry.cpp
 	src/util/gnuplot.cpp
 	src/util/hash.cpp
 	src/util/hdf5.cpp
@@ -316,6 +317,33 @@ if(UTIL_BUILD_APPS)
 	target_compile_features(pbar_demo PUBLIC cxx_std_20)
 	target_link_libraries(pbar_demo util)
 	target_compile_options(pbar_demo PRIVATE ${UTIL_COMPILE_OPTIONS})
+
+	set(UTIL_SDL2_TARGET "")
+	find_package(SDL2 CONFIG QUIET)
+	if(TARGET SDL2::SDL2)
+		set(UTIL_SDL2_TARGET SDL2::SDL2)
+	elseif(TARGET SDL2::SDL2-static)
+		set(UTIL_SDL2_TARGET SDL2::SDL2-static)
+	endif()
+
+	if(NOT UTIL_SDL2_TARGET)
+		find_package(PkgConfig QUIET)
+		if(PkgConfig_FOUND)
+			pkg_check_modules(SDL2 QUIET IMPORTED_TARGET sdl2)
+			if(TARGET PkgConfig::SDL2)
+				set(UTIL_SDL2_TARGET PkgConfig::SDL2)
+			endif()
+		endif()
+	endif()
+
+	if(UTIL_SDL2_TARGET)
+		add_executable(delaunay_demo src/apps/delaunay_demo.cpp)
+		target_compile_features(delaunay_demo PUBLIC cxx_std_20)
+		target_link_libraries(delaunay_demo util ${UTIL_SDL2_TARGET})
+		target_compile_options(delaunay_demo PRIVATE ${UTIL_COMPILE_OPTIONS})
+	else()
+		message(STATUS "SDL2 not found: skipping delaunay_demo")
+	endif()
 endif()
 
 if(UTIL_BUILD_APPS AND UTIL_LUA)
@@ -339,6 +367,7 @@ if(UTIL_BUILD_TESTS)
 			tests/error.cpp
 			tests/fixed_map.cpp
 			tests/functional.cpp
+			tests/geometry.cpp
 			tests/hash_map.cpp
 			tests/hash.cpp
 			tests/indexed_heap.cpp

@@ -48,6 +48,26 @@ TEMPLATE_PRODUCT_TEST_CASE("simple matrix identities", "[linalg]",
 	CHECK_SLOPPY(determinant(exp(a, 32)), exp(trace(a)));
 }
 
+TEST_CASE("vector cast, dot and cross", "[linalg]")
+{
+	util::Vector<int, 2> a(2, 3);
+	util::Vector<int, 2> b(5, 7);
+	auto a128 = a.to<util::int128>();
+	auto b128 = b.to<util::int128>();
+	CHECK(a128.x == 2);
+	CHECK(a128.y == 3);
+	CHECK(util::dot(a, b) == 31);
+	CHECK(util::cross(a, b) == -1);
+	CHECK(util::cross(a128, b128) == util::int128(-1));
+
+	util::Vector<int, 3> u(1, 0, 0);
+	util::Vector<int, 3> v(0, 1, 0);
+	auto w = util::cross(u, v);
+	CHECK(w.x == 0);
+	CHECK(w.y == 0);
+	CHECK(w.z == 1);
+}
+
 TEMPLATE_PRODUCT_TEST_CASE("complex matrix (anti)hermitian decomposition",
                            "[linalg]", (Matrix2, Matrix3),
                            (util::complex<float>, util::complex<double>))
